@@ -1,8 +1,23 @@
+// For spacebar panning flag
 import { Analytics } from '@vercel/analytics/react';
 import clsx from 'clsx';
-import { Pencil, Eraser, Trash2, Undo, Redo, ChevronDown, Download, Image, Copy, Menu } from 'lucide-react';
+import {
+	Pencil,
+	Eraser,
+	Trash2,
+	Undo,
+	Redo,
+	ChevronDown,
+	Download,
+	Image,
+	Copy,
+	Menu,
+	MoveIcon,
+	ZoomIn,
+	ZoomOut,
+} from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Stage, Layer, Line, Rect } from 'react-konva';
+import { Stage, Layer, Line, Rect } from 'react-konva/lib/ReactKonvaCore';
 
 import { Button } from '@/components/ui/button';
 import {
@@ -14,9 +29,22 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
 
+import { Toaster } from './components/ui/sonner';
+
 import type Konva from 'konva';
 
-type Tool = 'pen' | 'eraser';
+import 'konva/lib/Layer.js';
+import 'konva/lib/Stage.js';
+import 'konva/lib/shapes/Line.js';
+import 'konva/lib/shapes/Rect.js';
+
+declare global {
+	interface Window {
+		__paintit_spacebar?: boolean;
+	}
+}
+
+type Tool = 'pen' | 'eraser' | 'pan';
 
 interface DrawingLine {
 	color: string;
@@ -38,6 +66,7 @@ const getInitialLines = () => {
 };
 
 const App = () => {
+	const pinchStateRef = useRef<{ stagePos: { x: number; y: number }; stageScale: number } | null>(null);
 	const [tool, setTool] = useState<Tool>('pen');
 	const [lines, setLines] = useState<DrawingLine[]>(getInitialLines);
 	const [history, setHistory] = useState<DrawingLine[][]>(() => [getInitialLines()]);
@@ -48,12 +77,46 @@ const App = () => {
 	const [eraserSize, setEraserSize] = useState<number>(12);
 	const [mobileToolboxOpen, setMobileToolboxOpen] = useState(false);
 	const [transparentBg, setTransparentBg] = useState(false);
+	const [stageScale, setStageScale] = useState(1);
+	const [stagePos, setStagePos] = useState({ x: 0, y: 0 });
+	const [isZooming, setIsZooming] = useState(false);
+	const [isPanning, setIsPanning] = useState(false);
+	const [lastPanPos, setLastPanPos] = useState<{ x: number; y: number } | null>(null);
+	const lastDistRef = useRef<number | null>(null);
+	const lastCenterRef = useRef<{ x: number; y: number } | null>(null);
 	const isDrawing = useRef(false);
 	const stageRef = useRef<Konva.Stage>(null);
 	const isMobile = useIsMobile();
 
 	const currentSize = tool === 'pen' ? penSize : eraserSize;
 	const setCurrentSize = tool === 'pen' ? setPenSize : setEraserSize;
+
+	// Helper to check if pan mode is active (either tool is pan, or spacebar, or right click)
+	const isPanMode = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
+		if (tool === 'pan') return true;
+		if (event.evt instanceof MouseEvent) {
+			return (
+				event.evt.button === 2 ||
+				event.evt.buttons === 2 ||
+				(event.evt.button === 0 && event.evt.ctrlKey) ||
+				(event.evt.button === 0 && window.__paintit_spacebar)
+			);
+		}
+		return false;
+	};
+
+	const handleZoomIn = useCallback(() => {
+		setStageScale((prev) => Math.min(prev * 1.1, 4));
+	}, []);
+
+	const handleZoomOut = useCallback(() => {
+		setStageScale((prev) => Math.max(prev / 1.1, 0.2));
+	}, []);
+
+	const handleResetView = useCallback(() => {
+		setStageScale(1);
+		setStagePos({ x: 0, y: 0 });
+	}, []);
 
 	const handleExportPNG = useCallback(() => {
 		if (stageRef.current) {
@@ -138,37 +201,195 @@ const App = () => {
 	}, [lines]);
 
 	const handleMouseDown = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
-		isDrawing.current = true;
-		setShowToolbox(false);
-		const pos = event.target.getStage()?.getPointerPosition();
-		if (!pos) return;
-		const newLine: DrawingLine = { tool, points: [pos.x, pos.y], color, size: currentSize };
-		setLines((prevLines) => [...prevLines, newLine]);
+		if (isZooming) return;
+		if (isPanMode(event)) {
+			// Always allow panning if pan tool is selected or pan gesture
+			if (event.evt instanceof MouseEvent) {
+				setIsPanning(true);
+				setLastPanPos({ x: event.evt.clientX, y: event.evt.clientY });
+			} else if (event.evt instanceof TouchEvent && event.evt.touches.length === 1) {
+				setIsPanning(true);
+				setLastPanPos({
+					x: event.evt.touches[0].clientX,
+					y: event.evt.touches[0].clientY,
+				});
+			}
+			return;
+		}
+		if (tool === 'pen' || tool === 'eraser') {
+			isDrawing.current = true;
+			setShowToolbox(false);
+			const stage = event.target.getStage();
+			if (!stage) return;
+			const pointer = stage.getPointerPosition();
+			if (!pointer) return;
+			// Transform screen to stage coordinates
+			const transformed = stage.getRelativePointerPosition();
+			if (!transformed) return;
+			const newLine: DrawingLine = { tool, points: [transformed.x, transformed.y], color, size: currentSize };
+			setLines((prevLines) => [...prevLines, newLine]);
+		}
 	};
 
 	const handleMouseMove = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
+		if (isZooming) return;
+		if (isPanning && lastPanPos) {
+			let clientX;
+			let clientY;
+			if (event.evt instanceof MouseEvent) {
+				clientX = event.evt.clientX;
+				clientY = event.evt.clientY;
+			} else if (event.evt instanceof TouchEvent && event.evt.touches.length === 1) {
+				clientX = event.evt.touches[0].clientX;
+				clientY = event.evt.touches[0].clientY;
+			}
+			if (clientX !== undefined && clientY !== undefined) {
+				const dx = clientX - lastPanPos.x;
+				const dy = clientY - lastPanPos.y;
+				setStagePos((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+				setLastPanPos({ x: clientX, y: clientY });
+				return;
+			}
+		}
 		if (!isDrawing.current) return;
+		if (tool !== 'pen' && tool !== 'eraser') return;
 		const stage = event.target.getStage();
-		const point = stage?.getPointerPosition();
-		if (!point) return;
-
+		if (!stage) return;
+		const transformed = stage.getRelativePointerPosition();
+		if (!transformed) return;
 		setLines((prevLines) => {
 			if (prevLines.length === 0) return prevLines;
 			const lastLine = prevLines[prevLines.length - 1];
 			const updatedLine = {
 				...lastLine,
-				points: lastLine.points.concat([point.x, point.y]),
+				points: lastLine.points.concat([transformed.x, transformed.y]),
 			};
 			return [...prevLines.slice(0, -1), updatedLine];
 		});
 	};
 
 	const handleMouseUp = () => {
-		isDrawing.current = false;
-		setTimeout(() => setShowToolbox(true), 200);
+		if (isZooming) return;
+		if (isPanning) {
+			setIsPanning(false);
+			setLastPanPos(null);
+			return;
+		}
+		if (tool === 'pen' || tool === 'eraser') {
+			isDrawing.current = false;
+			setTimeout(() => setShowToolbox(true), 200);
+			setHistory((prevHistory) => [...prevHistory.slice(0, historyStep + 1), [...lines]]);
+			setHistoryStep((prev) => prev + 1);
+		}
+	};
+	// Spacebar panning support
+	useEffect(() => {
+		const handleSpace = (event: KeyboardEvent) => {
+			if (event.code === 'Space') window.__paintit_spacebar = event.type === 'keydown';
+		};
+		window.addEventListener('keydown', handleSpace);
+		window.addEventListener('keyup', handleSpace);
+		return () => {
+			window.removeEventListener('keydown', handleSpace);
+			window.removeEventListener('keyup', handleSpace);
+		};
+	}, []);
 
-		setHistory((prevHistory) => [...prevHistory.slice(0, historyStep + 1), [...lines]]);
-		setHistoryStep((prev) => prev + 1);
+	const handleWheel = (event: Konva.KonvaEventObject<WheelEvent>) => {
+		event.evt.preventDefault();
+		const stage = stageRef.current;
+		if (!stage) return;
+		const oldScale = stageScale;
+		const pointer = stage.getPointerPosition();
+		if (!pointer) return;
+		const mousePointTo = {
+			x: (pointer.x - stagePos.x) / oldScale,
+			y: (pointer.y - stagePos.y) / oldScale,
+		};
+		let direction = event.evt.deltaY > 0 ? 1 : -1;
+		if (event.evt.ctrlKey) direction = -direction;
+		const scaleBy = 1.05;
+		let newScale = direction > 0 ? oldScale * scaleBy : oldScale / scaleBy;
+		newScale = Math.max(0.2, Math.min(4, newScale));
+		setStageScale(newScale);
+		const newPos = {
+			x: pointer.x - mousePointTo.x * newScale,
+			y: pointer.y - mousePointTo.y * newScale,
+		};
+		setStagePos(newPos);
+	};
+
+	// Touch pinch zoom
+	const getDistance = (p1: { x: number; y: number }, p2: { x: number; y: number }) =>
+		Math.hypot(p1.x - p2.x, p1.y - p2.y);
+	const getCenter = (p1: { x: number; y: number }, p2: { x: number; y: number }) => ({
+		x: (p1.x + p2.x) / 2,
+		y: (p1.y + p2.y) / 2,
+	});
+
+	const getTouchPos = (stage: Konva.Stage, touch: Touch) => {
+		const rect = stage.container().getBoundingClientRect();
+		return {
+			x: touch.clientX - rect.left,
+			y: touch.clientY - rect.top,
+		};
+	};
+
+	const handleTouchStart = (event: Konva.KonvaEventObject<TouchEvent>) => {
+		if (event.evt.touches.length === 2) {
+			setIsZooming(true);
+			const stage = stageRef.current;
+			if (!stage) return;
+			const [touch1, touch2] = [event.evt.touches[0], event.evt.touches[1]];
+			const pos1 = getTouchPos(stage, touch1);
+			const pos2 = getTouchPos(stage, touch2);
+			lastDistRef.current = getDistance(pos1, pos2);
+			lastCenterRef.current = getCenter(pos1, pos2);
+			pinchStateRef.current = { stagePos: { ...stagePos }, stageScale };
+		}
+	};
+
+	const handleTouchMove = (event: Konva.KonvaEventObject<TouchEvent>) => {
+		if (event.evt.touches.length === 2) {
+			setIsZooming(true);
+			const stage = stageRef.current;
+			if (!stage) return;
+			const [touch1, touch2] = [event.evt.touches[0], event.evt.touches[1]];
+			const pos1 = getTouchPos(stage, touch1);
+			const pos2 = getTouchPos(stage, touch2);
+			if (lastDistRef.current && lastCenterRef.current && pinchStateRef.current) {
+				const dist = getDistance(pos1, pos2);
+				let scale = pinchStateRef.current.stageScale * (dist / lastDistRef.current);
+				scale = Math.max(0.2, Math.min(4, scale));
+				setStageScale(scale);
+				const center = getCenter(pos1, pos2);
+				// Calculate new stage position so that the zoom center stays under the fingers
+				const initialStagePos = pinchStateRef.current.stagePos;
+				const initialStageScale = pinchStateRef.current.stageScale;
+				const dx = center.x - lastCenterRef.current.x;
+				const dy = center.y - lastCenterRef.current.y;
+				// Adjust for scale
+				const scaleRatio = scale / initialStageScale;
+				const newStagePos = {
+					x: (initialStagePos.x - lastCenterRef.current.x) * scaleRatio + center.x + dx,
+					y: (initialStagePos.y - lastCenterRef.current.y) * scaleRatio + center.y + dy,
+				};
+				setStagePos(newStagePos);
+				lastDistRef.current = dist;
+				lastCenterRef.current = center;
+			}
+		}
+	};
+
+	const handleTouchEnd = (event: Konva.KonvaEventObject<TouchEvent>) => {
+		if (event.evt.touches.length < 2) {
+			setIsZooming(false);
+			lastDistRef.current = null;
+			lastCenterRef.current = null;
+			pinchStateRef.current = null;
+			setIsPanning(false);
+			setLastPanPos(null);
+		}
 	};
 
 	const handleClearCanvas = () => {
@@ -182,6 +403,8 @@ const App = () => {
 
 	const handleToolClick = (selectedTool: Tool) => {
 		setTool(selectedTool);
+		setIsPanning(false);
+		setLastPanPos(null);
 	};
 
 	const getLineProps = (line: DrawingLine) => ({
@@ -254,6 +477,17 @@ const App = () => {
 						>
 							<Eraser size={20} />
 						</button>
+						<button
+							aria-label="Pan tool"
+							className={clsx(
+								'flex h-10 w-10 items-center justify-center rounded-xl transition-all duration-200',
+								tool === 'pan' ? 'bg-indigo-500 text-white shadow-lg' : 'bg-gray-100 text-indigo-600 hover:bg-gray-200',
+							)}
+							onClick={() => handleToolClick('pan')}
+							type="button"
+						>
+							<MoveIcon size={20} />
+						</button>
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
 								<Button
@@ -304,6 +538,33 @@ const App = () => {
 					<span className="text-[10px] font-medium tracking-wider text-gray-500 uppercase">Actions</span>
 					<div className="flex items-center gap-1">
 						<button
+							aria-label="Zoom in"
+							className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+							onClick={handleZoomIn}
+							type="button"
+						>
+							<ZoomIn size={20} />
+						</button>
+						<button
+							aria-label="Zoom out"
+							className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+							onClick={handleZoomOut}
+							type="button"
+						>
+							<ZoomOut size={20} />
+						</button>
+						<button
+							aria-label="Reset view"
+							className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+							onClick={handleResetView}
+							type="button"
+						>
+							<svg fill="none" height="18" viewBox="0 0 20 20" width="18">
+								<circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="2" />
+								<path d="M10 7v3l2 2" stroke="currentColor" strokeLinecap="round" strokeWidth="2" />
+							</svg>
+						</button>
+						<button
 							aria-label="Undo"
 							className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-gray-600 transition-all duration-200 hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50"
 							disabled={historyStep <= 0}
@@ -336,7 +597,40 @@ const App = () => {
 	);
 
 	const renderMobileFloatingMenu = () => (
-		<div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2">
+		<div className="fixed bottom-4 left-4 z-50 flex flex-col items-center gap-2">
+			<div className="mb-2 flex flex-col gap-2">
+				<button
+					aria-label="Zoom in"
+					className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+					onClick={handleZoomIn}
+					type="button"
+				>
+					<svg fill="none" height="18" viewBox="0 0 20 20" width="18">
+						<path d="M10 5v10M5 10h10" stroke="currentColor" strokeLinecap="round" strokeWidth="2" />
+					</svg>
+				</button>
+				<button
+					aria-label="Zoom out"
+					className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+					onClick={handleZoomOut}
+					type="button"
+				>
+					<svg fill="none" height="18" viewBox="0 0 20 20" width="18">
+						<path d="M5 10h10" stroke="currentColor" strokeLinecap="round" strokeWidth="2" />
+					</svg>
+				</button>
+				<button
+					aria-label="Reset view"
+					className="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-indigo-600 transition-all duration-200 hover:bg-gray-200"
+					onClick={handleResetView}
+					type="button"
+				>
+					<svg fill="none" height="18" viewBox="0 0 20 20" width="18">
+						<circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="2" />
+						<path d="M10 7v3l2 2" stroke="currentColor" strokeLinecap="round" strokeWidth="2" />
+					</svg>
+				</button>
+			</div>
 			<button
 				aria-label="Pen tool"
 				className={clsx(
@@ -358,6 +652,17 @@ const App = () => {
 				type="button"
 			>
 				<Eraser size={20} />
+			</button>
+			<button
+				aria-label="Pan tool"
+				className={clsx(
+					'flex h-12 w-12 items-center justify-center rounded-full shadow-lg transition-all duration-200',
+					tool === 'pan' ? 'bg-indigo-500 text-white' : 'bg-white text-indigo-600 hover:bg-gray-50',
+				)}
+				onClick={() => handleToolClick('pan')}
+				type="button"
+			>
+				<MoveIcon size={20} />
 			</button>
 			<div className="mt-2 flex flex-col gap-2">
 				<button
@@ -550,24 +855,43 @@ const App = () => {
 				<div className="relative h-full w-full" style={{ touchAction: 'none' }}>
 					<Stage
 						height={window.innerHeight - 64}
+						onContextMenu={(ev) => ev.evt.preventDefault()}
 						onMouseDown={handleMouseDown}
 						onMousemove={handleMouseMove}
 						onMouseup={handleMouseUp}
 						onTouchEnd={(event) => {
-							event.evt.preventDefault();
-							handleMouseUp();
+							if (event.evt.touches.length < 2) {
+								event.evt.preventDefault();
+								handleTouchEnd(event);
+								handleMouseUp();
+							}
 						}}
 						onTouchMove={(event) => {
-							event.evt.preventDefault();
-							handleMouseMove(event);
+							if (event.evt.touches.length === 2) {
+								event.evt.preventDefault();
+								handleTouchMove(event);
+							} else if (event.evt.touches.length === 1) {
+								event.evt.preventDefault();
+								handleMouseMove(event);
+							}
 						}}
 						onTouchStart={(event) => {
-							event.evt.preventDefault();
-							handleMouseDown(event);
+							if (event.evt.touches.length === 2) {
+								event.evt.preventDefault();
+								handleTouchStart(event);
+							} else if (event.evt.touches.length === 1) {
+								event.evt.preventDefault();
+								handleMouseDown(event);
+							}
 						}}
+						onWheel={handleWheel}
 						ref={stageRef}
+						scaleX={stageScale}
+						scaleY={stageScale}
 						style={{ touchAction: 'none' }}
 						width={window.innerWidth}
+						x={stagePos.x}
+						y={stagePos.y}
 					>
 						{!transparentBg && (
 							<Layer>
@@ -590,8 +914,8 @@ const App = () => {
 				</>
 			)}
 			<Analytics />
+			<Toaster />
 		</div>
 	);
 };
-
 export default App;
